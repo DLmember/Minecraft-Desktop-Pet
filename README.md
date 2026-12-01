@@ -10,12 +10,7 @@
 
 ## 下载
 
-- **Windows v2.6.1** · [独立 EXE（直接运行）](https://github.com/DLmember/Minecraft-Desktop-Pet/releases/download/v2.6.1/Minecraft-Desktop-Pet-2.6.1-Windows-x64.exe) · [便携 ZIP](https://github.com/DLmember/Minecraft-Desktop-Pet/releases/download/v2.6.1/Minecraft-Desktop-Pet-2.6.1-Windows-x64.zip) · [更新说明](https://github.com/DLmember/Minecraft-Desktop-Pet/releases/tag/v2.6.1)
-- **macOS v2.6.0.2** · [通用 DMG（Apple Silicon / Intel）](https://github.com/DLmember/Minecraft-Desktop-Pet/releases/download/v2.6.0.2/Minecraft-Desktop-Pet-2.6.0.2-macOS-Universal.dmg)。macOS v2.6.1 稍后提供。
-
-支持 **Windows 10/11 x64、macOS（Apple Silicon 12+，Intel 13+）**。便携运行，不需要安装 Electron、Java 或额外运行环境。
-
-**首次启动默认开启完全鼠标穿透。** 请双击任务栏托盘图标打开控制台；想拖动桌宠时先取消“完全鼠标穿透”。图标可能收在任务栏的隐藏图标区域。
+[下载最新版本](https://github.com/DLmember/Minecraft-Desktop-Pet/releases/latest)
 
 ## 可以做什么
 
