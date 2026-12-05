@@ -40,6 +40,36 @@ impl App {
         hwnd
     }
     pub(super) unsafe fn show_panel(&mut self) {
+        // 优先启动原生 GPUI 控制台（零 WebView2 依赖）；诊断模式除外。
+        if !self.diagnostic {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    let candidates = [
+                        dir.join("gpui-console.exe"),
+                        dir.join("console").join("gpui-console.exe"),
+                    ];
+                    for console_exe in candidates {
+                        if console_exe.is_file() {
+                            let verb = wide("open");
+                            let file = wide(&console_exe.to_string_lossy());
+                            let work_dir = console_exe.parent().unwrap_or(dir);
+                            let dir_w = wide(&work_dir.to_string_lossy());
+                            let result = ShellExecuteW(
+                                self.hwnd,
+                                verb.as_ptr(),
+                                file.as_ptr(),
+                                null(),
+                                dir_w.as_ptr(),
+                                SW_SHOWNORMAL,
+                            );
+                            if result as isize > 32 {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if !self.panel.is_null() {
             ShowWindow(self.panel, SW_RESTORE);
             SetForegroundWindow(self.panel);
@@ -110,15 +140,15 @@ impl App {
         self.controls.clear();
         self.layout.clear();
         self.page_controls.clear();
-        self.building_page = 3;
-        for (i, text) in ["常规", "视线与角度", "其他设置"].iter().enumerate() {
+        self.building_page = 4;
+        for (i, text) in ["常规", "视线与角度", "其他设置", "界面"].iter().enumerate() {
             self.control(
                 "BUTTON",
                 text,
                 BS_RADIOBUTTON as u32 | BS_PUSHLIKE as u32 | WS_TABSTOP,
-                24 + i as i32 * 242,
+                24 + i as i32 * 180,
                 16,
-                226,
+                170,
                 34,
                 150 + i as i32,
             );
@@ -295,7 +325,108 @@ impl App {
         self.control("BUTTON", "✓", BS_PUSHBUTTON as u32 | WS_TABSTOP, 634, 522, 36, 28, 174);
         self.control("BUTTON", "直播采集窗口", BS_PUSHBUTTON as u32 | WS_TABSTOP, 150, 562, 160, 30, 186);
         self.control("BUTTON", "放到后面／移回前面", BS_PUSHBUTTON as u32 | WS_TABSTOP, 326, 562, 210, 30, 187);
+        self.check("Lunar 假全屏（F11）", 24, 480, 200, 197);
+        self.control("STATIC", "比例", 0, 230, 480, 36, 24, 0);
+        let combo = self.control(
+            "COMBOBOX",
+            "",
+            CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP,
+            266,
+            478,
+            118,
+            200,
+            250,
+        );
+        for label in ["自动", "16:9", "16:10", "21:9", "32:9", "4:3", "5:4", "3:2", "自定义"] {
+            let text = wide(label);
+            SendMessageW(combo, CB_ADDSTRING, 0, text.as_ptr() as isize);
+        }
+        let aspect_index = match self.settings.lunar_aspect.as_str() {
+            "16:9" => 1,
+            "16:10" => 2,
+            "21:9" => 3,
+            "32:9" => 4,
+            "4:3" => 5,
+            "5:4" => 6,
+            "3:2" => 7,
+            "custom" => 8,
+            _ => 0,
+        };
+        SendMessageW(combo, CB_SETCURSEL, aspect_index as WPARAM, 0);
+        self.control("STATIC", "自定义", 0, 392, 480, 52, 24, 0);
+        self.control(
+            "EDIT",
+            &self.settings.lunar_aspect_w.to_string(),
+            WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            446,
+            480,
+            46,
+            26,
+            251,
+        );
+        self.control("STATIC", ":", 0, 494, 480, 10, 24, 0);
+        self.control(
+            "EDIT",
+            &self.settings.lunar_aspect_h.to_string(),
+            WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            506,
+            480,
+            46,
+            26,
+            252,
+        );
+        self.control(
+            "BUTTON",
+            "应用",
+            BS_PUSHBUTTON as u32 | WS_TABSTOP,
+            560,
+            478,
+            60,
+            30,
+            253,
+        );
         self.building_page = 3;
+        self.control("STATIC", "界面外观", 0, 24, 78, 220, 24, 0);
+        self.control("STATIC", "背景颜色", 0, 24, 116, 110, 24, 0);
+        self.control(
+            "EDIT",
+            &self.settings.panel_bg_color.clone(),
+            WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            150,
+            112,
+            170,
+            30,
+            254,
+        );
+        self.control("BUTTON", "选颜色…", BS_PUSHBUTTON as u32 | WS_TABSTOP, 330, 112, 100, 30, 255);
+        self.control("STATIC", "背景图片", 0, 24, 162, 110, 24, 0);
+        self.control(
+            "STATIC",
+            &self.settings.panel_bg_image.clone(),
+            SS_PATHELLIPSIS,
+            150,
+            162,
+            350,
+            24,
+            301,
+        );
+        self.control("BUTTON", "选择图片…", BS_PUSHBUTTON as u32 | WS_TABSTOP, 510, 158, 116, 30, 256);
+        self.control("BUTTON", "清除图片", BS_PUSHBUTTON as u32 | WS_TABSTOP, 634, 158, 100, 30, 257);
+        self.control("STATIC", "图片透明度", 0, 24, 208, 110, 24, 0);
+        self.slider(258, 150, 204, 340, 0, 100);
+        self.control("STATIC", "", SS_RIGHT, 500, 208, 70, 24, 700);
+        self.control("BUTTON", "恢复默认", BS_PUSHBUTTON as u32 | WS_TABSTOP, 590, 204, 120, 30, 259);
+        self.control(
+            "STATIC",
+            "支持 PNG / JPG。图片按 cover 铺满整个控制台；透明度 0–100 可调。",
+            0,
+            24,
+            256,
+            710,
+            24,
+            0,
+        );
+        self.building_page = 4;
         self.control("BUTTON", "检查更新", BS_PUSHBUTTON as u32 | WS_TABSTOP, 24, 616, 120, 30, 170);
         self.control("BUTTON", "GitHub", BS_PUSHBUTTON as u32 | WS_TABSTOP, 614, 616, 120, 30, 169);
         self.control(
@@ -316,18 +447,18 @@ impl App {
         SetForegroundWindow(self.panel);
     }
     pub(super) unsafe fn show_page(&mut self, page: u8) {
-        self.panel_page = page.min(2);
+        self.panel_page = page.min(3);
         for &(hwnd, owner) in &self.page_controls {
             ShowWindow(
                 hwnd,
-                if owner == 3 || owner == self.panel_page {
+                if owner == 4 || owner == self.panel_page {
                     SW_SHOW
                 } else {
                     SW_HIDE
                 },
             );
         }
-        for i in 0..3 {
+        for i in 0..4 {
             SendMessageW(
                 self.ctrl(150 + i),
                 BM_SETCHECK,
@@ -536,6 +667,7 @@ impl App {
             (114, self.settings.arm_model == "classic"),
             (115, self.settings.arm_model == "slim"),
             (120, self.settings.always_on_top),
+            (197, self.settings.lunar_fullscreen),
             (121, self.settings.click_through),
             (122, self.settings.keyboard_enabled),
             (137, self.settings.hyp_quick_chat),
@@ -574,6 +706,26 @@ impl App {
         }
         EnableWindow(self.ctrl(212), if self.settings.chibi { 1 } else { 0 });
         SetWindowTextW(self.ctrl(300), wide(&self.settings.skin_name).as_ptr());
+        SetWindowTextW(self.ctrl(254), wide(&self.settings.panel_bg_color).as_ptr());
+        SetWindowTextW(
+            self.ctrl(301),
+            wide(if self.settings.panel_bg_image.is_empty() {
+                "未选择图片"
+            } else {
+                &self.settings.panel_bg_image
+            })
+            .as_ptr(),
+        );
+        SendMessageW(
+            self.ctrl(258),
+            TBM_SETPOS,
+            1,
+            self.settings.panel_bg_opacity.min(100) as isize,
+        );
+        SetWindowTextW(
+            self.ctrl(700),
+            wide(&format!("{}%", self.settings.panel_bg_opacity.min(100))).as_ptr(),
+        );
         let values = [
             (self.settings.scale * 100.).round() as i32,
             self.settings.head_sensitivity_x as i32,
@@ -639,6 +791,10 @@ impl App {
             211 => self.settings.typing_squash = value,
             212 => self.settings.chibi_body_scale = value,
             213 => self.settings.pat_volume = value.clamp(0., 100.) as u32,
+            258 => {
+                self.settings.panel_bg_opacity = value.clamp(0., 100.) as u32;
+                self.panel_bg_cache = None;
+            }
             220..=237 => {
                 self.settings
                     .active_custom_pose_mut()
@@ -655,15 +811,24 @@ impl App {
         self.settings.clean();
         self.wake();
         let text = match id {
-            200 | 201 | 204 | 211 | 212 | 213 => format!("{}%", value as i32),
+            200 | 201 | 204 | 211 | 212 | 213 | 258 => format!("{}%", value as i32),
             202 | 205 => format!("±{}°", value / 2.),
             207 => format!("{} FPS", self.settings.fps),
             _ => format!("{:+}°", value as i32),
         };
         SetWindowTextW(
-            self.ctrl(if id == 200 { 310 } else { id + 400 }),
+            self.ctrl(if id == 200 {
+                310
+            } else if id == 258 {
+                700
+            } else {
+                id + 400
+            }),
             wide(&text).as_ptr(),
         );
+        if id == 258 && !self.panel.is_null() {
+            InvalidateRect(self.panel, null(), 1);
+        }
         if tracking {
             if !self.slider_pending {
                 SetWindowTextW(self.status, wide("调整中，松手保存").as_ptr());
@@ -783,6 +948,82 @@ impl App {
             self.import(PathBuf::from(String::from_utf16_lossy(&buffer[..len])));
         }
     }
+    pub(super) unsafe fn choose_background_image(&mut self) {
+        let mut buffer = [0u16; 32768];
+        let filter = wide("图片 (*.png;*.jpg;*.jpeg)\0*.png;*.jpg;*.jpeg\0所有文件 (*.*)\0*.*\0\0");
+        let mut data: OPENFILENAMEW = std::mem::zeroed();
+        data.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        data.hwndOwner = if self.panel.is_null() { self.hwnd } else { self.panel };
+        data.lpstrFilter = filter.as_ptr();
+        data.lpstrFile = buffer.as_mut_ptr();
+        data.nMaxFile = buffer.len() as u32;
+        let title = wide("选择控制台背景图片");
+        data.lpstrTitle = title.as_ptr();
+        data.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if GetOpenFileNameW(&mut data) != 0 {
+            let len = buffer.iter().position(|&c| c == 0).unwrap_or(0);
+            let path = String::from_utf16_lossy(&buffer[..len]);
+            if !path.is_empty() {
+                self.settings.panel_bg_image = path;
+                self.settings.panel_bg_opacity = self.settings.panel_bg_opacity.max(1);
+                self.panel_bg_cache = None;
+                self.changed();
+                self.apply_theme();
+            }
+        }
+    }
+    pub(super) unsafe fn apply_bg_color_text(&mut self) {
+        let hwnd = self.ctrl(254);
+        if hwnd.is_null() {
+            return;
+        }
+        let mut buf = [0u16; 16];
+        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        let t = text.trim();
+        if t.len() == 7 && t.starts_with('#') && t[1..].chars().all(|c| c.is_ascii_hexdigit()) {
+            self.settings.panel_bg_color = t.to_uppercase();
+            self.panel_bg_cache = None;
+            self.save();
+            InvalidateRect(self.panel, null(), 1);
+        }
+    }
+    pub(super) unsafe fn choose_background_color(&mut self) {
+        let s = self.settings.panel_bg_color.trim().trim_start_matches('#');
+        let mut rgb = 0x00FFFFFFu32;
+        if s.len() == 6 {
+            if let (Ok(r), Ok(g), Ok(b)) = (
+                u32::from_str_radix(&s[0..2], 16),
+                u32::from_str_radix(&s[2..4], 16),
+                u32::from_str_radix(&s[4..6], 16),
+            ) {
+                rgb = r | (g << 8) | (b << 16);
+            }
+        }
+        let mut custom = [0u32; 16];
+        let mut data: CHOOSECOLORW = std::mem::zeroed();
+        data.lStructSize = std::mem::size_of::<CHOOSECOLORW>() as u32;
+        data.hwndOwner = if self.panel.is_null() { self.hwnd } else { self.panel };
+        data.rgbResult = rgb;
+        data.lpCustColors = custom.as_mut_ptr();
+        data.Flags = CC_FULLOPEN | CC_RGBINIT;
+        if ChooseColorW(&mut data) != 0 {
+            let c = data.rgbResult;
+            self.settings.panel_bg_color =
+                format!("#{:02X}{:02X}{:02X}", c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff);
+            self.panel_bg_cache = None;
+            self.changed();
+            self.apply_theme();
+        }
+    }
+    pub(super) unsafe fn reset_background(&mut self) {
+        self.settings.panel_bg_color = "#FFFFFF".into();
+        self.settings.panel_bg_image.clear();
+        self.settings.panel_bg_opacity = 35;
+        self.panel_bg_cache = None;
+        self.changed();
+        self.apply_theme();
+    }
 }
 pub(super) unsafe fn panel_proc(
     a: &mut App,
@@ -791,11 +1032,21 @@ pub(super) unsafe fn panel_proc(
     w: WPARAM,
     l: LPARAM,
 ) -> LRESULT {
-    if let Some(result)=a.theme_message(hwnd,msg,w,l) {return result;}
+    if let Some(result) = a.background_message(hwnd, msg, w, l) {
+        return result;
+    }
+    if let Some(result) = a.theme_message(hwnd, msg, w, l) {
+        return result;
+    }
     match msg {
         WM_COMMAND => {
             let id = (w & 0xffff) as u32;
-            if id == 184 || id == 185 || id == 196 {
+            let notify = ((w >> 16) & 0xffff) as u32;
+            if id == 250 && notify == CBN_SELCHANGE as u32 {
+                a.aspect_from_combo();
+            } else if id == 254 && notify == EN_CHANGE as u32 {
+                a.apply_bg_color_text();
+            } else if id == 184 || id == 185 || id == 196 {
                 if ((w >> 16) & 0xffff) as u32 == BN_CLICKED {
                     a.settings.keyboard_style = match id {
                         185 => "detailed",
