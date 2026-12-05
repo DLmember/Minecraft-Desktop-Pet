@@ -3849,7 +3849,14 @@ mod tests {
             f.draw(&s, &skin, &p);
             (f.rgba(), p.eyelid)
         };
-        let (open, _) = render(0.);
+        let open_t = (0..2400)
+            .map(|i| i as f32 / 240.)
+            .find(|t| {
+                let u = phase + *t * BLINK_RATE;
+                blink_closure(u) < 0.01
+            })
+            .expect("no fully open frame found");
+        let (open, _) = render(open_t);
         let t = (0..2400)
             .map(|i| i as f32 / 240.)
             .find(|t| {

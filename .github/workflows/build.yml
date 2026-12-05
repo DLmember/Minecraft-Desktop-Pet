@@ -15,10 +15,15 @@ jobs:
         run: |
           rustup target add x86_64-pc-windows-gnu
           sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+          sudo apt-get install -y -qq gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          key: windows-pet-gnu
       - name: Build pet
         env:
           CXX: x86_64-w64-mingw32-g++
+          AR: x86_64-w64-mingw32-ar
           WINDRES: x86_64-w64-mingw32-windres
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
         run: cargo build --manifest-path native/Cargo.toml --release --target x86_64-pc-windows-gnu
@@ -32,8 +37,12 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gpui-console
+          key: windows-gpui-msvc
       - name: Test GPUI console
-        run: cargo test --manifest-path gpui-console/Cargo.toml --release
+        run: cargo test --manifest-path gpui-console/Cargo.toml --release --target x86_64-pc-windows-msvc
       - name: Build GPUI console (MSVC + DirectX)
         run: cargo build --manifest-path gpui-console/Cargo.toml --release --target x86_64-pc-windows-msvc
       - uses: actions/upload-artifact@v4
@@ -66,14 +75,65 @@ jobs:
           name: windows
           path: Minecraft桌宠-*-Windows.zip
 
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dev libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            pkg-config \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-randr0-dev \
+            libvulkan-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            native
+            gpui-console
+          key: linux-gpui
+      - name: Test native core & GPUI console
+        run: |
+          cargo test --manifest-path native/Cargo.toml --lib --release
+          cargo test --manifest-path gpui-console/Cargo.toml --release --features x11
+      - name: Build Linux artifacts
+        run: |
+          cargo build --manifest-path native/Cargo.toml --lib --release
+          cargo build --manifest-path gpui-console/Cargo.toml --release --features x11
+      - name: Package Linux bundle
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' native/Cargo.toml | head -1)
+          mkdir -p out-linux
+          cp gpui-console/target/release/gpui-console out-linux/
+          cp native/target/release/libpet_core.a out-linux/
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md out-linux/
+          tar -czf "Minecraft桌宠-${VERSION}-Linux-x86_64.tar.gz" -C out-linux .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: Minecraft桌宠-*-Linux-x86_64.tar.gz
+
   macos:
     if: github.ref != 'refs/tags/v2.5'
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
         run: |
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          key: macos-native
       - name: Rust regression tests
         run: cargo test --manifest-path native/Cargo.toml --lib --release
       - name: Build
