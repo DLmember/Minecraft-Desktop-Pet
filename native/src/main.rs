@@ -32,6 +32,8 @@ const TRAY_MSG: u32 = WM_APP + 1;
 const KEY_MSG: u32 = WM_APP + 2;
 const SHOW_MSG: u32 = WM_APP + 10;
 const SNAPSHOT_MSG: u32 = WM_APP + 11;
+const FAKE_FS_MSG: u32 = WM_APP + 14;
+const RELOAD_SETTINGS_MSG: u32 = WM_APP + 15;
 static mut APP: *mut App = null_mut();
 static mut PET_HWND: HWND = null_mut();
 // Diagnostic runs can isolate their injected test events from the user's typing.
@@ -118,12 +120,10 @@ impl Surface {
                 continue;
             }
             last_sy = sy;
+            let src_row = (frame.pixels.as_ptr() as *const u32).add(sy * frame.width);
+            let dst_row = dest as *mut u32;
             for (x, &sx) in self.source_columns.iter().enumerate() {
-                std::ptr::copy_nonoverlapping(
-                    frame.pixels.as_ptr().add((sy * frame.width + sx) * 4),
-                    dest.add(x * 4),
-                    4,
-                );
+                *dst_row.add(x) = *src_row.add(sx);
             }
         }
         self.present(hwnd, pos, opacity);
@@ -280,10 +280,19 @@ pub struct App {
     next_draw: f64,
     next_topmost_check: f64,
     topmost_foreground: HWND,
+    fake_fullscreen_active: bool,
+    fake_prev_style: isize,
+    fake_prev_rect: RECT,
+    fake_game_hwnd: HWND,
     music: music::Monitor,
     panel_dark: bool,
     theme_override: Option<bool>,
     github_images: HIMAGELIST,
+    panel_bg_cache: Option<(String, Vec<u8>, i32, i32)>,
+    settings_mtime: Option<std::time::SystemTime>,
+    skin_mtime: Option<std::time::SystemTime>,
+    cape_mtime: Option<std::time::SystemTime>,
+    next_settings_check: f64,
     update_check: Option<std::sync::mpsc::Receiver<Result<String,String>>>,
     diagnostic: bool,
     input_trace: Vec<serde_json::Value>,
@@ -291,15 +300,30 @@ pub struct App {
 impl App {
     fn new(dir: PathBuf, diagnostic: bool) -> Self {
         let mut store = Store::new(dir);
-        let mut settings = store.load();
+        let settings = store.load();
         let bytes =
             std::fs::read(&settings.skin_path).unwrap_or_else(|_| render::DEFAULT_SKIN.to_vec());
         let skin = Skin::load(&bytes).unwrap_or_else(|_| Skin::load(render::DEFAULT_SKIN).unwrap());
-        settings.outer_layer = true;
-        settings.show_cape = true;
         let cape = load_cape(&settings);
         let pose = Pose::new(&settings);
         let notice = store.notice.clone();
+        let settings_mtime = std::fs::metadata(store.dir.join("settings.json"))
+            .and_then(|m| m.modified())
+            .ok();
+        let skin_mtime = if settings.skin_path.is_empty() {
+            None
+        } else {
+            std::fs::metadata(&settings.skin_path)
+                .and_then(|m| m.modified())
+                .ok()
+        };
+        let cape_mtime = if settings.cape_path.is_empty() {
+            None
+        } else {
+            std::fs::metadata(&settings.cape_path)
+                .and_then(|m| m.modified())
+                .ok()
+        };
         Self {
             settings,
             store,
@@ -372,10 +396,19 @@ impl App {
             next_draw: 0.,
             next_topmost_check: 0.,
             topmost_foreground: null_mut(),
+            fake_fullscreen_active: false,
+            fake_prev_style: 0,
+            fake_prev_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            fake_game_hwnd: null_mut(),
             music: music::Monitor::new(),
             panel_dark: false,
             theme_override: None,
             github_images: 0,
+            panel_bg_cache: None,
+            settings_mtime,
+            skin_mtime,
+            cape_mtime,
+            next_settings_check: 0.,
             update_check: None,
             diagnostic,
             input_trace: Vec::new(),
@@ -384,7 +417,12 @@ impl App {
     fn save(&mut self) {
         self.slider_pending = false;
         match self.store.save(&self.settings) {
-            Ok(()) => self.notice = "已保存".into(),
+            Ok(()) => {
+                self.notice = "已保存".into();
+                self.settings_mtime = std::fs::metadata(self.store.dir.join("settings.json"))
+                    .and_then(|m| m.modified())
+                    .ok();
+            }
             Err(e) => self.notice = format!("保存失败：{e}"),
         };
         unsafe {
@@ -392,6 +430,104 @@ impl App {
                 SetWindowTextW(self.status, wide(&self.notice).as_ptr());
             }
         }
+    }
+    unsafe fn reload_settings_from_disk(&mut self, force: bool) {
+        let path = self.store.dir.join("settings.json");
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if !force && (mtime.is_none() || self.settings_mtime == mtime) {
+            return;
+        }
+        let Ok(bytes) = std::fs::read(&path) else { return; };
+        let Ok(mut next) = serde_json::from_slice::<Settings>(&bytes) else { return; };
+        self.settings_mtime = mtime;
+        next.clean();
+
+        let prev = self.settings.clone();
+        let skin_path_changed = next.skin_path != prev.skin_path;
+        let next_skin_mtime = if next.skin_path.is_empty() {
+            None
+        } else {
+            std::fs::metadata(&next.skin_path).and_then(|m| m.modified()).ok()
+        };
+        let skin_file_changed = skin_path_changed || (next_skin_mtime.is_some() && next_skin_mtime != self.skin_mtime);
+
+        let cape_config_changed = next.cape_choice != prev.cape_choice
+            || next.cape_path != prev.cape_path
+            || next.show_cape != prev.show_cape;
+        let next_cape_mtime = if next.cape_path.is_empty() {
+            None
+        } else {
+            std::fs::metadata(&next.cape_path).and_then(|m| m.modified()).ok()
+        };
+        let cape_file_changed = cape_config_changed || (next_cape_mtime.is_some() && next_cape_mtime != self.cape_mtime);
+
+        let posture_input_changed = next.posture != prev.posture
+            || next.custom_base != prev.custom_base
+            || next.typing_mode != prev.typing_mode
+            || next.keyboard_enabled != prev.keyboard_enabled;
+        let scale_changed = (next.scale - prev.scale).abs() > 1e-4;
+        let flags_changed = next.always_on_top != prev.always_on_top
+            || next.click_through != prev.click_through;
+        let hook_changed = next.keyboard_enabled != prev.keyboard_enabled
+            || next.hyp_quick_chat != prev.hyp_quick_chat
+            || next.lunar_fullscreen != prev.lunar_fullscreen;
+        let autostart_changed = next.autostart != prev.autostart;
+        let main_hand_changed = next.main_hand != prev.main_hand;
+        let changed = next != prev;
+
+        if !next.lunar_fullscreen && self.fake_fullscreen_active {
+            self.restore_fake_fullscreen("假全屏已关闭，恢复窗口");
+        }
+
+        self.settings = next;
+
+        if skin_file_changed {
+            self.skin_mtime = next_skin_mtime;
+            if self.settings.skin_path.is_empty() {
+                if let Ok(skin) = Skin::load(render::DEFAULT_SKIN) {
+                    self.skin = skin;
+                }
+            } else if let Ok(skin_bytes) = std::fs::read(&self.settings.skin_path) {
+                if let Ok(skin) = Skin::load(&skin_bytes) {
+                    self.skin = skin;
+                }
+            }
+        }
+        if cape_file_changed {
+            self.cape_mtime = next_cape_mtime;
+            self.cape = load_cape(&self.settings);
+        }
+        if autostart_changed {
+            let _ = autostart::set_enabled(self.settings.autostart, &self.store.dir);
+        }
+        if posture_input_changed {
+            self.reset_keys();
+            self.pose.reset_swing();
+            self.pose.sit = if self.settings.is_sitting() { 1. } else { 0. };
+        } else if main_hand_changed {
+            self.pose.reset_swing();
+        }
+        if scale_changed {
+            self.resize_pet();
+        }
+        if flags_changed {
+            self.flags();
+        }
+        if hook_changed {
+            self.hook();
+        }
+        if changed || skin_file_changed || cape_file_changed {
+            self.next_draw = 0.;
+            self.wake();
+            self.refresh_panel();
+        }
+    }
+    unsafe fn poll_settings_file(&mut self, clock: f64) {
+        if clock < self.next_settings_check {
+            return;
+        }
+        self.next_settings_check = clock + 0.25;
+        self.reload_settings_from_disk(false);
     }
     fn reset_keys(&mut self) {
         self.pose.reset_keys();
@@ -604,6 +740,12 @@ impl App {
     }
     unsafe fn tick(&mut self) {
         let clock = self.start.elapsed().as_secs_f64();
+        if self.fake_fullscreen_active
+            && (self.fake_game_hwnd.is_null() || IsWindow(self.fake_game_hwnd) == 0)
+        {
+            self.restore_fake_fullscreen("Minecraft 已关闭，假全屏已自动退出");
+        }
+        self.poll_settings_file(clock);
         if clock >= self.next_display_check {
             self.next_display_check = clock + 1.;
             let mut info: MONITORINFOEXW = std::mem::zeroed();
@@ -814,10 +956,188 @@ impl App {
             },
         );
     }
+    unsafe fn set_taskbar_visible(&self, show: bool) {
+        for class in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+            let tray = FindWindowW(wide(class).as_ptr(), null());
+            if !tray.is_null() {
+                ShowWindow(tray, if show { SW_SHOW } else { SW_HIDE });
+            }
+        }
+    }
+    unsafe fn edit_number(&self, id: i32) -> Option<u32> {
+        let hwnd = self.ctrl(id);
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 32];
+        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if n <= 0 {
+            return None;
+        }
+        String::from_utf16_lossy(&buf[..n as usize]).trim().parse().ok()
+    }
+    unsafe fn aspect_from_combo(&mut self) {
+        let combo = self.ctrl(250);
+        if combo.is_null() {
+            return;
+        }
+        let idx = SendMessageW(combo, CB_GETCURSEL, 0, 0) as i32;
+        let value = match idx {
+            0 => "auto",
+            1 => "16:9",
+            2 => "16:10",
+            3 => "21:9",
+            4 => "32:9",
+            5 => "4:3",
+            6 => "5:4",
+            7 => "3:2",
+            8 => "custom",
+            _ => return,
+        };
+        self.settings.lunar_aspect = value.into();
+        self.changed();
+    }
+    unsafe fn is_game_window(hwnd: HWND) -> bool {
+        if hwnd.is_null() || IsWindow(hwnd) == 0 {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+        if n <= 0 {
+            return false;
+        }
+        let name = String::from_utf16_lossy(&class[..n as usize]);
+        matches!(name.as_str(), "LWJGL" | "GLFW30" | "GLFW32")
+    }
+    unsafe fn find_game_window() -> HWND {
+        for class in ["LWJGL", "GLFW30", "GLFW32"] {
+            let hwnd = FindWindowW(wide(class).as_ptr(), null());
+            if Self::is_game_window(hwnd) && IsWindowVisible(hwnd) != 0 {
+                return hwnd;
+            }
+        }
+        let fg = GetForegroundWindow();
+        if Self::is_game_window(fg) && IsWindowVisible(fg) != 0 {
+            return fg;
+        }
+        null_mut()
+    }
+    unsafe fn restore_fake_fullscreen(&mut self, reason: &str) {
+        let hwnd = self.fake_game_hwnd;
+        if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, self.fake_prev_style);
+            let r = self.fake_prev_rect;
+            if r.right > r.left && r.bottom > r.top {
+                SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+            }
+        }
+        self.set_taskbar_visible(true);
+        self.fake_fullscreen_active = false;
+        self.fake_game_hwnd = null_mut();
+        self.notice = reason.into();
+        self.wake();
+    }
+    unsafe fn toggle_fake_fullscreen(&mut self, hwnd: HWND) {
+        if self.fake_fullscreen_active {
+            self.restore_fake_fullscreen("已关闭假全屏，恢复窗口");
+            return;
+        }
+        let mut hwnd = hwnd;
+        if !Self::is_game_window(hwnd) {
+            hwnd = Self::find_game_window();
+        }
+        if hwnd.is_null() || IsWindow(hwnd) == 0 {
+            self.notice = "没有找到 Lunar 的 Minecraft 游戏窗口".into();
+            return;
+        }
+        let mut rect: RECT = std::mem::zeroed();
+        GetWindowRect(hwnd, &mut rect);
+        self.fake_prev_rect = rect;
+        self.fake_prev_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let mut style = self.fake_prev_style;
+        style &= !((WS_CAPTION | WS_THICKFRAME) as isize);
+        style |= WS_POPUP as isize;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+
+        let sw = GetSystemMetrics(SM_CXSCREEN);
+        let sh = GetSystemMetrics(SM_CYSCREEN);
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let m = if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0 {
+            info.rcMonitor
+        } else {
+            RECT { left: 0, top: 0, right: sw, bottom: sh }
+        };
+        let mw = m.right - m.left;
+        let mh = m.bottom - m.top;
+        // 过扫描 2 像素避免触发 Windows 全屏直出盖住 DWM 桌宠。
+        let base_w = mw + 2;
+        let base_h = mh + 2;
+        let mode = self.settings.lunar_aspect.as_str();
+        let ratio = if mode == "custom" {
+            Some((
+                self.settings.lunar_aspect_w.max(1),
+                self.settings.lunar_aspect_h.max(1),
+            ))
+        } else if mode == "auto" {
+            None
+        } else {
+            mode.split_once(':').and_then(|(a, b)| {
+                Some((a.parse::<u32>().ok()?.max(1), b.parse::<u32>().ok()?.max(1)))
+            })
+        };
+        let (w, h) = if let Some((aw, ah)) = ratio {
+            let r = aw as f64 / ah as f64;
+            let screen_r = base_w as f64 / base_h as f64;
+            if r >= screen_r {
+                (((base_h as f64 * r).round() as i32).max(base_w), base_h)
+            } else {
+                (base_w, ((base_w as f64 / r).round() as i32).max(base_h))
+            }
+        } else {
+            (base_w, base_h)
+        };
+        let x = m.left + (mw - w) / 2;
+        let y = m.top + (mh - h) / 2;
+        SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST,
+            x,
+            y,
+            w,
+            h,
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        );
+        self.set_taskbar_visible(false);
+        self.fake_fullscreen_active = true;
+        self.fake_game_hwnd = hwnd;
+        self.notice = "Lunar 假全屏已开启，再按 F11 关闭".into();
+        SetForegroundWindow(hwnd);
+        SetWindowPos(
+            self.hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        self.wake();
+    }
     unsafe fn hook(&mut self) {
         hyp_chat::enable(self.settings.hyp_quick_chat);
         let needed = self.settings.keyboard_enabled
             || self.settings.hyp_quick_chat
+            || self.settings.lunar_fullscreen
             || hyp_chat::has_pending_keyup();
         if !needed && !self.hook.is_null() {
             UnhookWindowsHookEx(self.hook);
@@ -838,13 +1158,10 @@ impl App {
     }
     unsafe fn changed(&mut self) {
         self.settings.clean();
-        self.settings.outer_layer = true;
-        self.settings.show_cape = true;
         self.save();
         self.flags();
         self.wake();
         self.refresh_panel();
-
     }
     unsafe fn import(&mut self, path: PathBuf) {
         self.download = None; // A later local choice wins over an older network request.
@@ -990,6 +1307,32 @@ impl App {
                 self.hook();
                 self.changed();
             }
+            197 => {
+                let enable = !self.settings.lunar_fullscreen;
+                if !enable && self.fake_fullscreen_active {
+                    self.restore_fake_fullscreen("已关闭假全屏，恢复窗口");
+                }
+                self.settings.lunar_fullscreen = enable;
+                self.hook();
+                self.changed();
+            }
+            253 => {
+                let w = self.edit_number(251).unwrap_or(16).clamp(1, 1000);
+                let h = self.edit_number(252).unwrap_or(9).clamp(1, 1000);
+                self.settings.lunar_aspect_w = w;
+                self.settings.lunar_aspect_h = h;
+                self.settings.lunar_aspect = "custom".into();
+                self.changed();
+            }
+            255 => self.choose_background_color(),
+            256 => self.choose_background_image(),
+            257 => {
+                self.settings.panel_bg_image.clear();
+                self.panel_bg_cache = None;
+                self.changed();
+                self.apply_theme();
+            }
+            259 => self.reset_background(),
             123 => {
                 self.settings.track_mouse = !self.settings.track_mouse;
                 self.changed();
@@ -1089,7 +1432,7 @@ impl App {
                 let kind=[render::Gesture::Wave,render::Gesture::Bounce,render::Gesture::Shy,render::Gesture::Clap][(id-178) as usize];
                 self.pose.trigger_gesture(kind,self.start.elapsed().as_secs_f32()); self.wake();
             }
-            150..=152 => self.show_page((id - 150) as u8),
+            150..=153 => self.show_page((id - 150) as u8),
             140..=143 => {
                 self.settings.scale = [0.75, 1., 1.25, 1.5][(id - 140) as usize];
                 self.resize_pet();
@@ -1245,6 +1588,36 @@ unsafe extern "system" fn keyboard_hook(code: i32, w: WPARAM, l: LPARAM) -> LRES
             } else {
                 k.vkCode
             };
+            if vk == 0x7A && !APP.is_null() && (*APP).settings.lunar_fullscreen {
+                let fg = GetForegroundWindow();
+                let mut title = [0u16; 256];
+                let n = GetWindowTextW(fg, title.as_mut_ptr(), title.len() as i32);
+                let is_lunar = n > 0
+                    && String::from_utf16_lossy(&title[..n as usize]).contains("Lunar Client");
+                if is_lunar || App::is_game_window(fg) {
+                    let mut r: RECT = std::mem::zeroed();
+                    GetWindowRect(fg, &mut r);
+                    let monitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                    let mut info: MONITORINFO = std::mem::zeroed();
+                    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                    let (mw, mh) = if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0 {
+                        (
+                            info.rcMonitor.right - info.rcMonitor.left,
+                            info.rcMonitor.bottom - info.rcMonitor.top,
+                        )
+                    } else {
+                        (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+                    };
+                    let full = (r.right - r.left) >= mw - 4 && (r.bottom - r.top) >= mh - 4;
+                    if full && !(*APP).fake_fullscreen_active {
+                        return CallNextHookEx(null_mut(), code, w, l);
+                    }
+                    if matches!(w as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                        PostMessageW(PET_HWND, FAKE_FS_MSG, fg as usize, 0);
+                    }
+                    return 1;
+                }
+            }
             PostMessageW(
                 PET_HWND,
                 KEY_MSG,
@@ -1302,6 +1675,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         msg if msg==WM_APP+13 && a.diagnostic => {
             let point=POINT{x:(l as u16 as i16) as i32,y:((l>>16) as u16 as i16) as i32};
             if w<5 {a.mouse_press(w,point,a.start.elapsed().as_secs_f32());} 0
+        }
+        FAKE_FS_MSG => {
+            a.toggle_fake_fullscreen(w as HWND);
+            0
+        }
+        RELOAD_SETTINGS_MSG => {
+            a.reload_settings_from_disk(true);
+            0
         }
         KEY_MSG => {
             if a.settings.keyboard_enabled {
@@ -1438,6 +1819,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             if !a.hook.is_null() {
                 UnhookWindowsHookEx(a.hook);
                 a.hook = null_mut();
+            }
+            if a.fake_fullscreen_active {
+                a.restore_fake_fullscreen("桌宠已退出");
             }
             if !a.panel.is_null() {
                 DestroyWindow(a.panel);

@@ -1,4 +1,5 @@
 /native/target/
+/gpui-console/target/
 /release/
 /.tmp/
 /.tools/

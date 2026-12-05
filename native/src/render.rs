@@ -1791,16 +1791,26 @@ fn parts_chibi(s: &Settings, skin: &Skin, pose: &Pose, cape: Option<&Cape>) -> V
     });
     v
 }
-#[cfg(target_os = "macos")]
+fn keyboard_shade_lut() -> &'static [[u8; 256]; 6] {
+    static LUT: std::sync::OnceLock<[[u8; 256]; 6]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let shades = [0.80f32, 0.80, 1., 0.62, 0.94, 0.86];
+        let mut lut = [[0u8; 256]; 6];
+        for (face, shade) in shades.into_iter().enumerate() {
+            for v in 0..256 {
+                let l = (((v as f32 / 255. + 0.055) / 1.055).powf(2.4) * shade).max(0.);
+                lut[face][v] = ((1.055 * l.powf(1. / 2.4) - 0.055) * 255. + 0.5) as u8;
+            }
+        }
+        lut
+    })
+}
 fn keyboard_shades(color: [u8; 3]) -> [[u8; 3]; 6] {
-    [0.80f32, 0.80, 1., 0.62, 0.94, 0.86].map(|shade| color.map(|c| {
-        let l = (((c as f32 / 255. + 0.055) / 1.055).powf(2.4) * shade).max(0.);
-        ((1.055 * l.powf(1. / 2.4) - 0.055) * 255. + 0.5) as u8
-    }))
+    let lut = keyboard_shade_lut();
+    std::array::from_fn(|face| color.map(|c| lut[face][c as usize]))
 }
 /// Intersect the three integer half-planes with a scanline. All edge rules are
 /// unchanged; only skip pixels outside the triangle before entering the hot loop.
-#[cfg(target_os = "macos")]
 fn covered_span(coverage: [i64; 3], steps: [i64; 3], width: usize) -> std::ops::Range<usize> {
     let mut first = 0i64;
     let mut end = width as i64;
@@ -1823,13 +1833,13 @@ pub struct Frame {
     pub pixels: Vec<u8>,
     depth: Vec<f32>,
     pub bounds: [i32; 4],
+    prev_bounds: [i32; 4],
     keyboard_color: [u8; 3],
-    #[cfg(target_os = "macos")]
     keyboard_shades: [[u8; 3]; 6],
     keyboard_detailed: bool,
     #[cfg(target_os = "macos")]
     pub(crate) metal_mesh: Option<metal_test::Mesh>,
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     reference_coverage: bool,
 }
 impl Frame {
@@ -1843,12 +1853,39 @@ impl Frame {
         if self.metal_mesh.is_some() {
             self.pixels = Vec::new();
             self.depth = Vec::new();
+            self.prev_bounds = [0; 4];
         }
     }
     fn ensure_raster(&mut self) {
         let count = self.width * self.height;
-        self.pixels.resize(count * 4, 0);
-        self.depth.resize(count, f32::INFINITY);
+        if self.pixels.len() != count * 4 || self.depth.len() != count {
+            self.pixels.resize(count * 4, 0);
+            self.depth.resize(count, f32::INFINITY);
+            self.prev_bounds = [0, 0, self.width as i32, self.height as i32];
+        }
+    }
+    fn clear_dirty(&mut self) {
+        let x0 = self.prev_bounds[0].clamp(0, self.width as i32) as usize;
+        let y0 = self.prev_bounds[1].clamp(0, self.height as i32) as usize;
+        let x1 = self.prev_bounds[2].clamp(0, self.width as i32) as usize;
+        let y1 = self.prev_bounds[3].clamp(0, self.height as i32) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        if x0 == 0 && x1 == self.width {
+            let start = y0 * self.width;
+            let end = y1 * self.width;
+            self.pixels[start * 4..end * 4].fill(0);
+            self.depth[start..end].fill(f32::INFINITY);
+        } else {
+            for y in y0..y1 {
+                let row = y * self.width;
+                let s = row + x0;
+                let e = row + x1;
+                self.pixels[s * 4..e * 4].fill(0);
+                self.depth[s..e].fill(f32::INFINITY);
+            }
+        }
     }
     pub(crate) fn deferred(w: usize, h: usize) -> Self {
         Self {
@@ -1857,13 +1894,13 @@ impl Frame {
             pixels: Vec::new(),
             depth: Vec::new(),
             bounds: [0; 4],
+            prev_bounds: [0; 4],
             keyboard_color: [131, 135, 138],
-            #[cfg(target_os = "macos")]
             keyboard_shades: keyboard_shades([131, 135, 138]),
             keyboard_detailed: false,
             #[cfg(target_os = "macos")]
             metal_mesh: None,
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(test)]
             reference_coverage: false,
         }
     }
@@ -1875,8 +1912,9 @@ impl Frame {
         let rgb = u32::from_str_radix(s.keyboard_color.trim_start_matches('#'), 16).unwrap_or(0x83878A);
         self.keyboard_detailed = s.keyboard_style == "detailed";
         let color = [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8];
-        #[cfg(target_os = "macos")]
-        if color != self.keyboard_color { self.keyboard_shades = keyboard_shades(color); }
+        if color != self.keyboard_color {
+            self.keyboard_shades = keyboard_shades(color);
+        }
         self.keyboard_color = color;
         #[cfg(target_os = "macos")]
         let software = self.metal_mesh.is_none();
@@ -1884,24 +1922,25 @@ impl Frame {
         let software = true;
         if software {
             self.ensure_raster();
-            self.pixels.fill(0);
-            self.depth.fill(f32::INFINITY);
+            self.clear_dirty();
             self.bounds = [self.width as i32, self.height as i32, 0, 0];
         }
         let cape = cape.filter(|_| s.show_cape);
-        for part in parts_with_cape(s, skin, pose, cape) {
+        let parts = parts_with_cape(s, skin, pose, cape);
+        for part in &parts {
             if part.cape {
                 if let Some(c) = cape {
-                    self.draw_box(&part, Tex::of(&c.image, &c.colors));
+                    self.draw_box(part, Tex::of(&c.image, &c.colors));
                 }
             } else {
-                self.draw_box(&part, Tex::of(&skin.image, &skin.colors));
+                self.draw_box(part, Tex::of(&skin.image, &skin.colors));
             }
         }
-        self.draw_decorations(s,skin,pose);
+        self.draw_decorations(s, skin, pose);
         if software {
-            self.draw_effects(s,skin,pose);
-            self.draw_tease_hand(s,skin,pose);
+            self.draw_effects(s, skin, pose);
+            self.draw_tease_hand(s, pose, &parts);
+            self.prev_bounds = self.bounds;
         } else {
             self.draw_letters(s, skin, pose);
         }
@@ -2149,31 +2188,28 @@ impl Frame {
             .ceil()
             .min(self.height as f32) as usize;
         // Entirely off-canvas geometry has no scanline span (also avoids unsigned subtraction).
-        #[cfg(target_os = "macos")]
-        if minx >= maxx || miny >= maxy { return; }
+        if minx >= maxx || miny >= maxy {
+            return;
+        }
         let tex_width = skin.image.width();
         let tex_height = skin.image.height();
+        let skin_raw = skin.image.as_raw();
         let texscale = tex_width as f32 / 64.;
-        let shades = [0.80f32, 0.80, 1., 0.62, 0.94, 0.86];
-        #[cfg(target_os = "macos")]
+        let inv_texscale = texscale.recip();
+        let lut_face = &shade_lut()[face];
+        let kb_lut = &keyboard_shade_lut()[face];
         let gray = if let Some(rgb) = b.color {
-            rgb.map(|c| {
-                let l = (((c as f32 / 255. + 0.055) / 1.055).powf(2.4) * shades[face]).max(0.);
-                ((1.055 * l.powf(1. / 2.4) - 0.055) * 255. + 0.5) as u8
-            })
+            rgb.map(|c| kb_lut[c as usize])
         } else {
             self.keyboard_shades[face]
         };
-        #[cfg(not(target_os = "macos"))]
-        let gray = b.color.unwrap_or(self.keyboard_color).map(|c| {
-            let l = (((c as f32 / 255. + 0.055) / 1.055).powf(2.4) * shades[face]).max(0.);
-            ((1.055 * l.powf(1. / 2.4) - 0.055) * 255. + 0.5) as u8
-        });
         let legend = if b.keyboard && b.color.is_some() && face == 2 {
             keyboard_model::legend(b.uv.x as u32)
         } else {
             ""
         };
+        let inv_size_x = if b.size.x != 0. { b.size.x.recip() } else { 0. };
+        let inv_size_z = if b.size.z != 0. { b.size.z.recip() } else { 0. };
         // Flat top-face markings, using the same surface/depth as the keyboard.
         // No extra boxes, textures or height; dimensions follow either body type.
         let key_gray = gray.map(|channel| (channel as f32 * 0.78).round() as u8);
@@ -2214,45 +2250,42 @@ impl Frame {
             )
         });
         let detailed_keys = self.keyboard_detailed && face == 2;
-        let sample_lut = if skin.colors.is_empty() { Some(&shade_lut()[face]) } else { None };
+        let sample_lut = if skin.colors.is_empty() { Some(lut_face) } else { None };
+        let steps_x = edges.map(|(_, dy, _)| -dy * 256);
+        let span_width = maxx - minx;
         for y in miny..maxy {
             let row_a = a0 + (y - miny) as f32 * ay;
             let row_c = c0 + (y - miny) as f32 * cy;
             let coverage = edges.map(|(dx, _, start)| start + dx * (y - miny) as i64 * 256);
-            #[cfg(target_os = "macos")]
-            let span = covered_span(coverage, edges.map(|(_, dy, _)| -dy * 256), maxx - minx);
-            #[cfg(all(test, target_os = "macos"))]
-            let span = if self.reference_coverage { 0..maxx-minx } else { span };
-            #[cfg(target_os = "macos")]
+            let span = covered_span(coverage, steps_x, span_width);
+            #[cfg(test)]
+            let span = if self.reference_coverage { 0..span_width } else { span };
             let pixels = (minx + span.start)..(minx + span.end);
-            #[cfg(not(target_os = "macos"))]
-            let pixels = minx..maxx;
-            #[cfg(target_os = "macos")]
             let mut painted = (pixels.end, pixels.start);
+            let row_offset = y * self.width;
             for x in pixels {
-                #[cfg(not(target_os = "macos"))]
-                if (0..3).any(|e| coverage[e] - edges[e].1 * (x - minx) as i64 * 256 < 0) {
+                #[cfg(test)]
+                if self.reference_coverage
+                    && (0..3).any(|e| coverage[e] - edges[e].1 * (x - minx) as i64 * 256 < 0)
+                {
                     continue;
                 }
-                #[cfg(all(test, target_os = "macos"))]
-                if self.reference_coverage && (0..3).any(|e| coverage[e] - edges[e].1 * (x - minx) as i64 * 256 < 0) {
-                    continue;
-                }
-                let a = row_a + (x - minx) as f32 * ax;
-                let c = row_c + (x - minx) as f32 * cx;
+                let dx = (x - minx) as f32;
+                let a = row_a + dx * ax;
+                let c = row_c + dx * cx;
                 let z = p[1].z + za * a + zc * c;
-                let i = y * self.width + x;
+                let i = row_offset + x;
                 if z >= self.depth[i] {
                     continue;
                 }
                 let (color, alpha) = if b.keyboard {
                     if b.color.is_some() {
-                        let tx = (tex[1].x + ta.x * a + tc.x * c) / texscale;
-                        let ty = (tex[1].y + ta.y * a + tc.y * c) / texscale;
+                        let tx = (tex[1].x + ta.x * a + tc.x * c) * inv_texscale;
+                        let ty = (tex[1].y + ta.y * a + tc.y * c) * inv_texscale;
                         let ink = keyboard_model::legend_alpha(
                             legend,
-                            (tx - b.uv.x - b.size.z) / b.size.x,
-                            (ty - b.uv.y) / b.size.z,
+                            (tx - b.uv.x - b.size.z) * inv_size_x,
+                            (ty - b.uv.y) * inv_size_z,
                         );
                         (gray.map(|channel| (channel as f32 * (1. - ink) + 40. * ink) as u8), 255)
                     } else {
@@ -2260,17 +2293,22 @@ impl Frame {
                         let is_key = if detailed_keys {
                             let top = uv[1] + (uv[0] - uv[1]) * a + (uv[2] - uv[1]) * c;
                             let local = top - b.uv - Vec2::new(b.size.z, 0.);
-                            let row = ((local.y / b.size.z - 0.2) / 0.3).round();
+                            let row = ((local.y * inv_size_z - 0.2) / 0.3).round();
                             let stagger = if row == 1. { 0.025 } else { -0.025 };
-                            let col = (local.x / b.size.x * 6. - stagger * 6.).round();
-                            let center = Vec2::new((col / 6. + stagger) * b.size.x,
-                                (0.2 + row * 0.3) * b.size.z);
+                            let col = (local.x * inv_size_x * 6. - stagger * 6.).round();
+                            let center = Vec2::new(
+                                (col / 6. + stagger) * b.size.x,
+                                (0.2 + row * 0.3) * b.size.z,
+                            );
                             let distance = (local - center).abs();
                             let half_side = b.size.z * 0.11;
                             (0. ..=2.).contains(&row)
                                 && (1. ..=5.).contains(&col)
-                                && distance.x <= half_side && distance.y <= half_side
-                        } else { false };
+                                && distance.x <= half_side
+                                && distance.y <= half_side
+                        } else {
+                            false
+                        };
                         (if is_key { key_gray } else { gray }, 255)
                     }
                 } else {
@@ -2279,13 +2317,21 @@ impl Frame {
                     let xx = (tx as u32).min(tex_width - 1);
                     let yy = (ty as u32).min(tex_height - 1);
                     let ti = (yy * tex_width + xx) as usize;
-                    {
-                        let p = skin.image.get_pixel(xx, yy);
-                        let color = if let Some(lut) = sample_lut {
-                            [lut[0][p[0] as usize], lut[1][p[1] as usize], lut[2][p[2] as usize]]
-                        } else { skin.colors[ti][face] };
-                        (color, p[3])
+                    let raw_off = ti * 4;
+                    let alpha = skin_raw[raw_off + 3];
+                    if alpha < 16 {
+                        continue;
                     }
+                    let color = if let Some(lut) = sample_lut {
+                        [
+                            lut[0][skin_raw[raw_off] as usize],
+                            lut[1][skin_raw[raw_off + 1] as usize],
+                            lut[2][skin_raw[raw_off + 2] as usize],
+                        ]
+                    } else {
+                        skin.colors[ti][face]
+                    };
+                    (color, alpha)
                 };
                 if alpha < 16 {
                     continue;
@@ -2306,21 +2352,10 @@ impl Frame {
                         (aa + (self.pixels[off + 3] as u32 * inv + 127) / 255) as u8;
                 }
                 self.depth[i] = z;
-                #[cfg(target_os = "macos")]
-                {
-                    painted.0 = painted.0.min(x);
-                    painted.1 = x + 1;
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    self.bounds[0] = self.bounds[0].min(x as i32);
-                    self.bounds[1] = self.bounds[1].min(y as i32);
-                    self.bounds[2] = self.bounds[2].max(x as i32 + 1);
-                    self.bounds[3] = self.bounds[3].max(y as i32 + 1);
-                }
+                painted.0 = painted.0.min(x);
+                painted.1 = x + 1;
             }
             // Update the frame bounds once per painted scanline.
-            #[cfg(target_os = "macos")]
             if painted.0 < painted.1 {
                 self.bounds[0] = self.bounds[0].min(painted.0 as i32);
                 self.bounds[1] = self.bounds[1].min(y as i32);
@@ -2353,7 +2388,6 @@ fn edge(a: Vec3, b: Vec3, p: Vec3) -> f32 {
 mod tests {
     use super::*;
     #[test]
-    #[cfg(target_os = "macos")]
     fn scanline_spans_match_integer_edge_coverage() {
         for width in [0,1,17,525] {
             for value in [-1025,-256,-1,0,1,256,1025] {
@@ -2367,7 +2401,6 @@ mod tests {
         }
     }
     #[test]
-    #[cfg(target_os = "macos")]
     fn scanline_spans_match_random_half_planes() {
         let mut seed = 713u64;
         let mut next = || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1); (seed >> 32) as i64 };
@@ -2380,13 +2413,12 @@ mod tests {
         }
     }
     #[test]
-    #[cfg(target_os = "macos")]
     fn scanline_raster_is_pixel_identical() {
         let mut skin = Skin::load(DEFAULT_SKIN).unwrap();
         // Include semitransparent outer layers, where a single coverage error doubles blending.
         for pixel in skin.image.pixels_mut() { if pixel[3] > 0 { pixel[3] = 160; } }
         for chibi in [false,true] { for posture in ["standing","sitting","custom"] {
-            for style in ["simple","detailed"] {
+            for style in ["simple","detailed","mechanical"] {
                 let mut s = Settings::default();
                 s.chibi=chibi; s.posture=posture.into(); s.keyboard_style=style.into();
                 s.keyboard_color="#01020A".into(); s.breathing_animation=true;
@@ -2403,7 +2435,73 @@ mod tests {
         }}
     }
     #[test]
-    #[cfg(target_os = "macos")]
+    fn dirty_rect_clear_is_pixel_identical_across_frames() {
+        let skin = Skin::load(DEFAULT_SKIN).unwrap();
+        let mut s = Settings::default();
+        s.posture = "sitting".into();
+        s.keyboard_style = "mechanical".into();
+        s.breathing_animation = true;
+        s.music_notes = true;
+        s.typing_letters = true;
+        let mut pose = Pose::new(&s);
+        pose.music_playing = true;
+        let mut reused = Frame::new(360, 420);
+        for step in 0..8 {
+            let t = step as f32 * 0.25;
+            if step == 2 {
+                pose.tease(t);
+                pose.pat(t);
+            }
+            if step == 4 {
+                pose.key(65, true, t, &s);
+            }
+            s.model_rotation = [step as f32 * 8. - 20., step as f32 * 12. - 30., 0.];
+            pose.update(&s, &skin, Vec2::new(30. * step as f32, 180.), 360., 420., false, t, 0.016);
+            reused.draw(&s, &skin, &pose);
+            let mut fresh = Frame::new(360, 420);
+            fresh.draw(&s, &skin, &pose);
+            assert_eq!(reused.pixels, fresh.pixels, "pixels mismatch at step {step}");
+            assert_eq!(reused.depth, fresh.depth, "depth mismatch at step {step}");
+        }
+    }
+    #[test]
+    fn raster_benchmark_optimized_vs_reference() {
+        let skin = Skin::load(DEFAULT_SKIN).unwrap();
+        let mut s = Settings::default();
+        s.posture = "sitting".into();
+        s.keyboard_style = "mechanical".into();
+        s.breathing_animation = true;
+        let mut pose = Pose::new(&s);
+        pose.update(&s, &skin, Vec2::new(120., 210.), 360., 420., false, 1.5, 0.016);
+        let iters = 120;
+
+        let mut opt = Frame::new(450, 525);
+        opt.draw(&s, &skin, &pose); // warm
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            opt.draw(&s, &skin, &pose);
+        }
+        let opt_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let mut ref_f = Frame::new(450, 525);
+        ref_f.reference_coverage = true;
+        ref_f.draw(&s, &skin, &pose); // warm
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            ref_f.pixels.fill(0);
+            ref_f.depth.fill(f32::INFINITY);
+            ref_f.prev_bounds = [0; 4];
+            ref_f.draw(&s, &skin, &pose);
+        }
+        let ref_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        assert_eq!(opt.pixels, ref_f.pixels);
+        println!(
+            "[BENCH 450x525 mechanical] optimized={opt_ms:.3}ms/frame vs reference={ref_ms:.3}ms/frame ({:.2}x speedup)",
+            ref_ms / opt_ms
+        );
+    }
+    #[test]
     fn cached_keyboard_shades_match_original_formula() {
         for color in [[0,0,0],[1,2,10],[131,135,138],[255,255,255],[255,0,128]] {
             let cached = keyboard_shades(color);
@@ -2417,7 +2515,6 @@ mod tests {
         }
     }
     #[test]
-    #[cfg(target_os = "macos")]
     fn offscreen_triangles_leave_frame_untouched() {
         let skin = Skin::load(DEFAULT_SKIN).unwrap();
         let s = Settings::default();
@@ -3752,7 +3849,14 @@ mod tests {
             f.draw(&s, &skin, &p);
             (f.rgba(), p.eyelid)
         };
-        let (open, _) = render(0.);
+        let open_t = (0..2400)
+            .map(|i| i as f32 / 240.)
+            .find(|t| {
+                let u = phase + *t * BLINK_RATE;
+                blink_closure(u) < 0.01
+            })
+            .expect("no fully open frame found");
+        let (open, _) = render(open_t);
         let t = (0..2400)
             .map(|i| i as f32 / 240.)
             .find(|t| {

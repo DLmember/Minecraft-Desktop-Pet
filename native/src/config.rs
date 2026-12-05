@@ -75,6 +75,20 @@ pub struct Settings {
     pub typing_squash: f32,
     pub scale: f32,
     pub always_on_top: bool,
+    /// Lunar 适配全屏：按 F11 切换无边框假全屏，并拦截游戏自己的 F11。
+    pub lunar_fullscreen: bool,
+    /// 假全屏比例：auto / 16:9 / 16:10 / 21:9 / 32:9 / 4:3 / 5:4 / 3:2 / custom
+    pub lunar_aspect: String,
+    /// 自定义假全屏比例宽（仅 custom 时生效）。
+    pub lunar_aspect_w: u32,
+    /// 自定义假全屏比例高（仅 custom 时生效）。
+    pub lunar_aspect_h: u32,
+    /// 控制台背景颜色（#RRGGBB）。
+    pub panel_bg_color: String,
+    /// 控制台背景图片（PNG/JPG）；空字符串表示不使用。
+    pub panel_bg_image: String,
+    /// 背景图片不透明度 0..=100。
+    pub panel_bg_opacity: u32,
     pub click_through: bool,
     pub track_mouse: bool,
     pub keyboard_enabled: bool,
@@ -135,6 +149,13 @@ impl Default for Settings {
             typing_squash: 5.,
             scale: 1.,
             always_on_top: true,
+            lunar_fullscreen: false,
+            lunar_aspect: "auto".into(),
+            lunar_aspect_w: 16,
+            lunar_aspect_h: 9,
+            panel_bg_color: "#FFFFFF".into(),
+            panel_bg_image: String::new(),
+            panel_bg_opacity: 35,
             click_through: false,
             track_mouse: true,
             keyboard_enabled: true,
@@ -247,6 +268,16 @@ impl Settings {
         self.head_center_x = self.head_center_x.clamp(-60., 60.);
         self.head_center_y = self.head_center_y.clamp(-60., 60.);
         self.pat_volume = self.pat_volume.min(100);
+        if !["auto", "16:9", "16:10", "21:9", "32:9", "4:3", "5:4", "3:2", "custom"]
+            .contains(&self.lunar_aspect.as_str())
+        {
+            self.lunar_aspect = "auto".into();
+        }
+        self.lunar_aspect_w = self.lunar_aspect_w.clamp(1, 1000);
+        self.lunar_aspect_h = self.lunar_aspect_h.clamp(1, 1000);
+        self.panel_bg_color = normalize_keyboard_color(&self.panel_bg_color)
+            .unwrap_or_else(|| "#FFFFFF".into());
+        self.panel_bg_opacity = self.panel_bg_opacity.min(100);
         if !["left", "right", "mapped", "reverse"].contains(&self.main_hand.as_str()) {
             self.main_hand = "right".into();
         }
@@ -838,5 +869,43 @@ mod tests {
             assert_eq!(store.load().keyboard_style, style);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lunar_and_panel_appearance_fields_clamp_and_persist() {
+        let dir = std::env::temp_dir().join(format!("pet-lunar-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::new(dir.clone());
+        let mut s = Settings::first_run_defaults();
+        assert!(!s.lunar_fullscreen);
+        assert_eq!(s.lunar_aspect, "auto");
+        assert_eq!(s.panel_bg_color, "#FFFFFF");
+
+        s.lunar_fullscreen = true;
+        s.lunar_aspect = "invalid".into();
+        s.lunar_aspect_w = 0;
+        s.lunar_aspect_h = 99999;
+        s.panel_bg_color = "bad".into();
+        s.panel_bg_opacity = 250;
+        s.outer_layer = false;
+        s.show_cape = false;
+        s.clean();
+        assert_eq!(s.lunar_aspect, "auto");
+        assert_eq!(s.lunar_aspect_w, 1);
+        assert_eq!(s.lunar_aspect_h, 1000);
+        assert_eq!(s.panel_bg_color, "#FFFFFF");
+        assert_eq!(s.panel_bg_opacity, 100);
+
+        s.lunar_aspect = "21:9".into();
+        s.panel_bg_color = "#f6f8fa".into();
+        store.save(&s).unwrap();
+        let reloaded = store.load();
+        assert!(reloaded.lunar_fullscreen);
+        assert_eq!(reloaded.lunar_aspect, "21:9");
+        assert_eq!(reloaded.panel_bg_color, "#F6F8FA");
+        assert!(!reloaded.outer_layer);
+        assert!(!reloaded.show_cape);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -173,11 +173,10 @@ impl TeaseHand {
 impl Frame {
     /// 把当前循环帧的手部素材画在头部：抓点对准头部中心，整只手随「可调戏」
     /// 的透明度/弹入缩放淡入淡出。只画手本身，不带手腕/前臂。
-    pub(super) fn draw_tease_hand(&mut self, s: &Settings, skin: &Skin, pose: &Pose) {
+    pub(super) fn draw_tease_hand(&mut self, s: &Settings, pose: &Pose, parts: &[BoxPart]) {
         if pose.hand_alpha <= 0.004 { return; }
         let Some(hand) = tease_hand() else { return; };
         if hand.frames.is_empty() || hand.grip_diameter <= 0.01 { return; }
-        let parts = parts_with_cape(s, skin, pose, None);
         let head_index = if s.chibi || !s.outer_layer { 0 } else { 1 };
         if parts.len() <= head_index { return; }
         let head = &parts[head_index];
@@ -400,6 +399,7 @@ pub(crate) fn install_glyphs(bytes: &[u8]) -> bool {
 }
 pub(super) fn glyphs()-> &'static Vec<[u8;576]> {
     GLYPHS.get_or_init(|| {
+        #[allow(unused_mut)]
         let mut result=vec![[0;576];95];
         #[cfg(windows)] unsafe {
             use windows_sys::Win32::Graphics::Gdi::*;
