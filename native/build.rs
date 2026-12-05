@@ -39,10 +39,6 @@ fn main() {
         .expect("archiver (ar/llvm-ar) required");
     assert!(status.success());
     println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static=audio_probe");
-    println!("cargo:rustc-link-lib=ole32");
-    println!("cargo:rustc-link-lib=uuid");
-    println!("cargo:rustc-link-lib=kernel32");
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=../assets/icon.ico");
     let out = out_dir.join("app-res.o");

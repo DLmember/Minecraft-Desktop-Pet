@@ -65,7 +65,7 @@ jobs:
           path: out
       - name: Package
         run: |
-          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' native/Cargo.toml | head -1)
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' native/Cargo.toml | tr -d '\r' | head -1)
           mv out/minecraft-pet.exe "out/Minecraft桌宠.exe"
           cp 使用说明.md CHANGELOG.md LICENSE THIRD_PARTY_NOTICES.md out/
           cp -R native/licenses out/
@@ -111,7 +111,7 @@ jobs:
           cargo build --manifest-path gpui-console/Cargo.toml --release --features x11
       - name: Package Linux bundle
         run: |
-          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' native/Cargo.toml | head -1)
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' native/Cargo.toml | tr -d '\r' | head -1)
           mkdir -p out-linux
           cp gpui-console/target/release/gpui-console out-linux/
           cp native/target/release/libpet_core.a out-linux/

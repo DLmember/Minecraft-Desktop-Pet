@@ -1,5 +1,13 @@
 use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
-unsafe extern "C" {fn pet_music_poll()->bool;fn pet_music_init()->bool;fn pet_music_close();}
+#[link(name = "audio_probe", kind = "static")]
+unsafe extern "C" {
+    fn pet_music_poll() -> bool;
+    fn pet_music_init() -> bool;
+    fn pet_music_close();
+}
+#[link(name = "ole32")]
+#[link(name = "uuid")]
+unsafe extern "C" {}
 pub struct Monitor {
     enabled:Arc<AtomicBool>,playing:Arc<AtomicBool>,stop:Arc<AtomicBool>,started:bool,
 }
